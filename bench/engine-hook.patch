@@ -1,0 +1,208 @@
+diff --git a/cc/benchmark-dir/benchmark.cc b/cc/benchmark-dir/benchmark.cc
+index fc52e64e..9c82fee8 100644
+--- a/cc/benchmark-dir/benchmark.cc
++++ b/cc/benchmark-dir/benchmark.cc
+@@ -5,13 +5,19 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstdlib>
+ #include <string>
+ 
+ #include "benchmark.h"
+ 
+ using namespace FASTER::core;
+ 
++#ifdef USE_MY_ENGINE
++#include "faster_adapter.hpp"
++using store_t = MyEngineStore;
++#else
+ using store_t = FasterKv<Key, Value, disk_t>;
++#endif
+ 
+ int main(int argc, char* argv[]) {
+   constexpr size_t kNumArgs = 4;
+@@ -29,7 +35,13 @@ int main(int argc, char* argv[]) {
+ 
+   // FASTER store has a hash table with approx. kInitCount / 2 entries and a log of size 16 GB
+   size_t init_size = next_power_of_two(kInitCount / 2);
+-  store_t store{ init_size, 17179869184, "storage" };
++  const char* log_mib_env = std::getenv("FASTER_LOG_MIB");
++  uint64_t faster_log_bytes = log_mib_env ? (std::strtoull(log_mib_env, nullptr, 10) << 20) : 268435456ULL;
++  const char* dir_env = std::getenv("FASTER_STORAGE_DIR");
++  std::string faster_dir = (dir_env && *dir_env) ? dir_env : "storage";
++  const char* frac_env = std::getenv("FASTER_MUTABLE_FRAC");
++  double mutable_frac = frac_env ? std::strtod(frac_env, nullptr) : 0.4;
++  store_t store{ init_size, faster_log_bytes, faster_dir, mutable_frac };
+ 
+   run(&store, workload, num_threads);
+ 
+diff --git a/cc/benchmark-dir/benchmark.h b/cc/benchmark-dir/benchmark.h
+index 72236d68..e940b438 100644
+--- a/cc/benchmark-dir/benchmark.h
++++ b/cc/benchmark-dir/benchmark.h
+@@ -2,6 +2,9 @@
+ // Licensed under the MIT license.
+ 
+ #pragma once
++#include <algorithm>
++#include <cmath>
++#include <random>
+ 
+ #include <atomic>
+ #include <chrono>
+@@ -43,8 +46,8 @@ static constexpr BenchmarkType benchmark_type = BenchmarkType::TIME_BASED;
+ static_assert(benchmark_type == BenchmarkType::TIME_BASED ||
+               benchmark_type == BenchmarkType::OPS_BASED);
+ 
+-static constexpr uint64_t kInitCount = 250000000;
+-static constexpr uint64_t kTxnCount = 1000000000;
++static constexpr uint64_t kInitCount = 40000000;
++static constexpr uint64_t kTxnCount = 40000000;
+ static constexpr uint64_t kChunkSize = 3200;
+ static constexpr uint64_t kRefreshInterval = 64;
+ static constexpr uint64_t kCompletePendingInterval = 1600;
+@@ -357,61 +360,105 @@ void SetThreadAffinity(size_t core) {
+ #endif
+ }
+ 
++inline uint64_t ycsb_fnv1a_64(uint64_t val) noexcept {
++  uint64_t h = 0xCBF29CE484222325ULL;
++  for (int i = 0; i < 8; i++) {
++    h ^= (val & 0xFF);
++    h *= 0x100000001B3ULL;
++    val >>= 8;
++  }
++  return h;
++}
++
+ void load_files(const std::string& load_filename, const std::string& run_filename) {
+-  constexpr size_t kFileChunkSize = 131072;
++  if (load_filename == "uniform" || load_filename == "zipf") {
++    const std::string dist = (run_filename == "uniform" || run_filename == "zipf")
++                                 ? run_filename
++                                 : load_filename;
++    printf("generating %" PRIu64 " init keys and %" PRIu64 " %s txns in memory...\n",
++           kInitCount, kTxnCount, dist.c_str());
++
++    init_keys_ = alloc_aligned<uint64_t>(64, kInitCount * sizeof(uint64_t));
++    for (uint64_t i = 0; i < kInitCount; ++i) {
++      init_keys_.get()[i] = i;
++    }
++
++    txn_keys_ = alloc_aligned<uint64_t>(64, kTxnCount * sizeof(uint64_t));
++    if (dist == "zipf") {
++      const double theta = 0.99;
++      const double alpha = 1.0 / (1.0 - theta);
++      const double zetan = [&]() {
++        double sum = 0.0;
++        for (uint64_t i = 1; i <= kInitCount; i++) {
++          sum += 1.0 / std::pow(static_cast<double>(i), theta);
++        }
++        return sum;
++      }();
++      const double zeta2 = 1.0 + std::pow(0.5, theta);
++      const double eta =
++          (1.0 - std::pow(2.0 / static_cast<double>(kInitCount), 1.0 - theta)) /
++          (1.0 - (zeta2 / zetan));
++
++      std::mt19937_64 rng(1337);
++      std::uniform_real_distribution<double> uni(0.0, 1.0);
++      for (uint64_t i = 0; i < kTxnCount; ++i) {
++        double u = uni(rng);
++        double uz = u * zetan;
++        uint64_t rank;
++        if (uz < 1.0) rank = 0;
++        else if (uz < 1.0 + std::pow(0.5, theta)) rank = 1;
++        else rank = static_cast<uint64_t>(
++            static_cast<double>(kInitCount) * std::pow(eta * u - eta + 1.0, alpha));
++        if (rank >= kInitCount) rank = kInitCount - 1;
++        txn_keys_.get()[i] = ycsb_fnv1a_64(rank) % kInitCount;
++      }
++    } else {
++      std::mt19937_64 rng(42);
++      for (uint64_t i = 0; i < kTxnCount; ++i) {
++        txn_keys_.get()[i] = rng() % kInitCount;
++      }
++    }
++    printf("generated %" PRIu64 " init keys and %" PRIu64 " txns.\n", kInitCount, kTxnCount);
++    return;
++  }
+ 
++  constexpr size_t kFileChunkSize = 131072;
+   auto chunk_guard = alloc_aligned<uint64_t>(512, kFileChunkSize);
+   uint64_t* chunk = chunk_guard.get();
+ 
+   FASTER::benchmark::File init_file{ load_filename };
+-
+   printf("loading keys from %s into memory...\n", load_filename.c_str());
+-
+   init_keys_ = alloc_aligned<uint64_t>(64, kInitCount * sizeof(uint64_t));
+   uint64_t count = 0;
+-
+   uint64_t offset = 0;
+-  while(true) {
++  while (true) {
+     uint64_t size = init_file.Read(chunk, kFileChunkSize, offset);
+-    for(uint64_t idx = 0; idx < size / 8; ++idx) {
+-      init_keys_.get()[count] = chunk[idx];
+-      ++count;
+-    }
+-    if(size == kFileChunkSize) {
+-      offset += kFileChunkSize;
+-    } else {
+-      break;
++    for (uint64_t idx = 0; idx < size / 8; ++idx) {
++      init_keys_.get()[count++] = chunk[idx];
+     }
++    if (size == kFileChunkSize) offset += kFileChunkSize;
++    else break;
+   }
+-  if(kInitCount != count) {
++  if (kInitCount != count) {
+     printf("Init file load fail!\n");
+     exit(1);
+   }
+-
+   printf("loaded %" PRIu64 " keys.\n", count);
+ 
+   FASTER::benchmark::File txn_file{ run_filename };
+-
+   printf("loading txns from %s into memory...\n", run_filename.c_str());
+-
+   txn_keys_ = alloc_aligned<uint64_t>(64, kTxnCount * sizeof(uint64_t));
+-
+   count = 0;
+   offset = 0;
+-
+-  while(true) {
++  while (true) {
+     uint64_t size = txn_file.Read(chunk, kFileChunkSize, offset);
+-    for(uint64_t idx = 0; idx < size / 8; ++idx) {
+-      txn_keys_.get()[count] = chunk[idx];
+-      ++count;
+-    }
+-    if(size == kFileChunkSize) {
+-      offset += kFileChunkSize;
+-    } else {
+-      break;
++    for (uint64_t idx = 0; idx < size / 8; ++idx) {
++      txn_keys_.get()[count++] = chunk[idx];
+     }
++    if (size == kFileChunkSize) offset += kFileChunkSize;
++    else break;
+   }
+-  if(kTxnCount != count) {
++  if (kTxnCount != count) {
+     printf("Txn file load fail!\n");
+     exit(1);
+   }
+@@ -521,7 +568,7 @@ void thread_run_benchmark(S* store, size_t thread_idx) {
+ 
+         UpsertContext context{ txn_keys_.get()[idx], upsert_value };
+         Status result = store->Upsert(context, callback, 1);
+-        if (result == Status::Ok) {
++        if (result != Status::Ok) {
+           log_warn("Upsert returned unexpected status: %s", StatusStr(result));
+         }
+         ++writes_done;
